@@ -82,7 +82,9 @@ GENERIC_STOPWORDS = {
     'rice', 'chicken', 'bbq', 'grill', 'house', 'express', 'khmer', 'cambodia',
     'phnom', 'penh', 'siem', 'reap', 'kampot', 'battambang', 'sihanoukville',
     'koh', 'kong', 'svay', 'rieng', 'takeo', 'kandal', 'kampong', 'cham', 'thom',
-    'speu', 'chhnang', 'pursat', 'banteay', 'meanchey', 'poipet', 'bavet'
+    'speu', 'chhnang', 'pursat', 'banteay', 'meanchey', 'poipet', 'bavet',
+    'toul', 'kork', 'kouk', 'bkk', 'bkk1', 'bkk2', 'bkk3', 'ttp', 'daun', 'doun',
+    'sen', 'sok', 'chamkar', 'mon', 'chbar', 'ampov', 'russey', 'keo', 'orusey', 'orussey'
 }
 
 def normalize_cambodian_text(text: Any) -> str:
@@ -325,7 +327,7 @@ def score_pair(v1: str, v2: str, allow_phonetic: bool = False) -> float:
     if v1 == v2:
         return 1.0
 
-    # Strip generic stopwords ("cafe", "coffee", "restaurant", etc.) so "Baksey Cafe" != "Dong Tong Cafe"
+    # Strip generic stopwords ("cafe", "coffee", "toul kork", "bkk", etc.)
     d1 = strip_generic_words(v1)
     d2 = strip_generic_words(v2)
     if not d1 or not d2:
@@ -340,10 +342,10 @@ def score_pair(v1: str, v2: str, allow_phonetic: bool = False) -> float:
         from difflib import SequenceMatcher
         base = SequenceMatcher(None, d1, d2).ratio()
 
-    if allow_phonetic:
+    if allow_phonetic and len(d1) >= 5 and len(d2) >= 5:
         p1 = phonetic_khmer_latin(d1)
         p2 = phonetic_khmer_latin(d2)
-        if len(p1) >= 4 and len(p2) >= 4:
+        if len(p1) >= 5 and len(p2) >= 5:
             if p1 == p2:
                 return 1.0
             if HAS_RAPIDFUZZ:
@@ -361,7 +363,7 @@ def find_crm_matches(
     lead_cols: Dict[str, str],
     crm_cols: Dict[str, str],
     crm_index: Dict[str, Any],
-    radius_meters: float = 300.0,
+    radius_meters: float = 150.0,
     p4_threshold: float = 0.75,
     p3_threshold: float = 0.50,
     city_branch_radius_meters: float = 5000.0
@@ -418,7 +420,6 @@ def find_crm_matches(
             if not crm_name:
                 continue
 
-            # Compare full names + bilingual/core brand variants
             allow_phonetic = (dist_m <= radius_meters)
             score = score_pair(lead_name, crm_name, allow_phonetic=allow_phonetic)
 
@@ -441,7 +442,7 @@ def find_crm_matches(
             else:
                 reason_detail = f"Proximity ({int(dist_m)}m)"
 
-            # Rule B: Local radius check (<= proximity_radius)
+            # Rule B: Local radius check (<= proximity_radius, default 150m)
             if dist_m <= radius_meters:
                 if score > best_score:
                     best_score = score
@@ -475,14 +476,12 @@ def find_best_apify_row(
     if df_apify is None or df_apify.empty:
         return None
 
-    # 1. Exact Google Place ID match
     gid_col = lead_cols.get('google_id')
     if gid_col and pd.notnull(lead_row.get(gid_col)):
         g_id = str(lead_row.get(gid_col)).strip()
         if g_id and g_id in apify_index['place_map']:
             return df_apify.loc[apify_index['place_map'][g_id]]
 
-    # 2. Match by GRID and pick best-scoring candidate (not blindly iloc[0])
     g_key = str(grid_val).strip()
     cand_indices = apify_index['grid_map'].get(g_key, [])
     if cand_indices:
@@ -507,7 +506,6 @@ def find_best_apify_row(
                 best_idx = c_idx
         return df_apify.loc[best_idx]
 
-    # 3. Fallback: input_url substring match
     if apify_cols.get('input_url'):
         lead_name_str = str(lead_row.get(lead_cols.get('name', ''), '')).strip().lower()
         if len(lead_name_str) >= 4:
@@ -616,7 +614,7 @@ st.sidebar.title("⚙️ Settings")
 country_filter = st.sidebar.text_input("Country Code Filter", "KH")
 p3_threshold = st.sidebar.slider("P3 Potential Match starts at (%)", 40, 80, 50, 5) / 100.0
 p4_threshold = st.sidebar.slider("P4 Duplicate starts at (%)", 60, 95, 75, 5) / 100.0
-proximity_radius = st.sidebar.slider("Local GPS Proximity Radius (Meters)", 50, 1000, 300, 50)
+proximity_radius = st.sidebar.slider("Local GPS Proximity Radius (Meters)", 50, 1000, 150, 25)
 city_branch_radius = st.sidebar.slider("City-Wide Branch Match Radius (Meters)", 1000, 10000, 5000, 500)
 
 default_categories = [
