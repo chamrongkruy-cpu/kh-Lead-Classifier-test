@@ -112,6 +112,41 @@ def strip_generic_words(s: str) -> str:
     tokens = [t for t in s.split() if t not in GENERIC_STOPWORDS]
     return " ".join(tokens)
 
+
+KHMER_CULINARY_MAP = [
+    (r'បាយឆា', ' fried rice '),
+    (r'បាយមាន់', ' chicken rice '),
+    (r'បាយសាច់ជ្រូក', ' pork rice '),
+    (r'បាយគោដុត', ' beef rice '),
+    (r'បាយខ្ចប់', ' packed rice '),
+    (r'បាយខ្លាញ់មាន់', ' chicken oil rice '),
+    (r'មីឆា', ' fried noodle '),
+    (r'មីហិរ|មីហឹរ', ' spicy noodle '),
+    (r'គុយទាវកាត់', ' rice roll '),
+    (r'គុយទាវ', ' noodle '),
+    (r'លតឆា', ' lort cha '),
+    (r'នំបញ្ចុក', ' nom banh chok '),
+    (r'នំបុ័ង|នំប៉័ង', ' bread banh mi '),
+    (r'នំគូឆាយ', ' chive cake '),
+    (r'បុកល្ហុង', ' papaya salad '),
+    (r'ប្រហិត', ' meatball '),
+    (r'សាច់អាំង', ' bbq '),
+    (r'ស៊ុប', ' soup '),
+    (r'កាហ្វេ', ' coffee '),
+    (r'តែគុជ', ' bubble tea '),
+    (r'ភោជនីយដ្ឋាន|អាហារដ្ឋាន', ' restaurant '),
+    (r'ផ្ទះបាយ', ' kitchen ')
+]
+
+def translate_khmer_culinary(text: str) -> str:
+    """Translate common Khmer food/venue words into English equivalents for cross-language CRM matching."""
+    if not text:
+        return ""
+    s = str(text)
+    for k_pat, eng_rep in KHMER_CULINARY_MAP:
+        s = re.sub(k_pat, eng_rep, s)
+    return s
+
 def extract_name_variants(text: Any) -> List[str]:
     """Generate clean variants: full normalized name, core name without '(Location)', and bilingual segments."""
     if pd.isna(text) or text is None:
@@ -136,6 +171,11 @@ def extract_name_variants(text: Any) -> List[str]:
         p_norm = normalize_cambodian_text(part)
         if len(p_norm) >= 3:
             variants.add(p_norm)
+
+    # Add Khmer-to-English culinary translated variant (e.g., "បាយឆា 99" -> "fried rice 99")
+    translated_core = normalize_cambodian_text(translate_khmer_culinary(no_paren))
+    if len(translated_core) >= 3:
+        variants.add(translated_core)
 
     # Only keep variants that contain at least one distinctive (non-generic) word
     clean_variants = [v for v in variants if strip_generic_words(v)]
@@ -503,10 +543,17 @@ def find_crm_matches(
                     best_score = score
                     best_crm_idx = int(crm_idx)
                     match_reason = reason_detail
-            # Rule C: City-wide branch fallback (<= 5,000m) ONLY when full name+branch similarity >= 90%
-            elif dist_m <= city_branch_radius_meters and score >= 0.90:
-                if score > best_score:
-                    best_score = score
+            # Rule C: City-wide branch fallback (<= 5,000m) when full name+branch OR translated core name >= 90%
+            elif dist_m <= city_branch_radius_meters:
+                city_score = score
+                crm_vars = crm_index['name_variants'][crm_idx]
+                for lv in lead_variants:
+                    for cv in crm_vars:
+                        v_sc = score_pair(lv, cv, allow_phonetic=False)
+                        if v_sc > city_score:
+                            city_score = v_sc
+                if city_score >= 0.90 and city_score > best_score:
+                    best_score = city_score
                     best_crm_idx = int(crm_idx)
                     match_reason = f"City-wide Branch Match ({int(dist_m)}m)"
 
