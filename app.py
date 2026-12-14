@@ -76,6 +76,15 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+GENERIC_STOPWORDS = {
+    'restaurant', 'cafe', 'coffee', 'tea', 'milk', 'pizza', 'burger', 'kitchen',
+    'food', 'shop', 'store', 'bakery', 'bar', 'pub', 'soup', 'noodle', 'noodles',
+    'rice', 'chicken', 'bbq', 'grill', 'house', 'express', 'khmer', 'cambodia',
+    'phnom', 'penh', 'siem', 'reap', 'kampot', 'battambang', 'sihanoukville',
+    'koh', 'kong', 'svay', 'rieng', 'takeo', 'kandal', 'kampong', 'cham', 'thom',
+    'speu', 'chhnang', 'pursat', 'banteay', 'meanchey', 'poipet', 'bavet'
+}
+
 def normalize_cambodian_text(text: Any) -> str:
     """Normalize English/Khmer/Chinese store names, stripping brackets, hyphens, and noise words."""
     if pd.isna(text) or text is None:
@@ -96,6 +105,10 @@ def normalize_cambodian_text(text: Any) -> str:
 
     s = re.sub(r'[^\w\s\u1780-\u17ff\u4e00-\u9fff]', ' ', s)
     return re.sub(r'\s+', ' ', s).strip()
+
+def strip_generic_words(s: str) -> str:
+    tokens = [t for t in s.split() if t not in GENERIC_STOPWORDS]
+    return " ".join(tokens)
 
 def extract_name_variants(text: Any) -> List[str]:
     """Generate clean variants: full normalized name, core name without '(Location)', and bilingual segments."""
@@ -122,7 +135,9 @@ def extract_name_variants(text: Any) -> List[str]:
         if len(p_norm) >= 3:
             variants.add(p_norm)
 
-    return list(variants)
+    # Only keep variants that contain at least one distinctive (non-generic) word
+    clean_variants = [v for v in variants if strip_generic_words(v)]
+    return clean_variants
 
 def phonetic_khmer_latin(text: str) -> str:
     """Normalize common Khmer-to-English romanization spelling variants (ai/ay, ei/ey, ph/p, kh/k, spaces)."""
@@ -145,6 +160,37 @@ def clean_phone(val: Any) -> str:
     digits = ''.join(filter(str.isdigit, s))
     return digits[-8:] if len(digits) >= 8 else digits
 
+def extract_place_id(url: Any) -> str:
+    if pd.isna(url) or url is None:
+        return ""
+    m = re.search(r'query_place_id=([^&]+)', str(url))
+    return m.group(1).strip() if m else ""
+
+def extract_lead_coords(lead_row: pd.Series, lead_cols: Dict[str, str]) -> Tuple[Optional[float], Optional[float]]:
+    """Extract valid Cambodia coordinates from separate lat/lng columns or combined google_coordinates."""
+    lat_val = lead_row.get(lead_cols.get('lat', ''))
+    lng_val = lead_row.get(lead_cols.get('lng', ''))
+    try:
+        if pd.notnull(lat_val) and pd.notnull(lng_val):
+            lat = float(lat_val)
+            lng = float(lng_val)
+            if 9.0 <= lat <= 15.0 and 102.0 <= lng <= 108.0:
+                return lat, lng
+    except Exception:
+        pass
+
+    comb_col = lead_cols.get('combined_coords')
+    if comb_col and pd.notnull(lead_row.get(comb_col)):
+        parts = [p.strip() for p in str(lead_row.get(comb_col)).split(',')]
+        if len(parts) == 2:
+            try:
+                lat, lng = float(parts[0]), float(parts[1])
+                if 9.0 <= lat <= 15.0 and 102.0 <= lng <= 108.0:
+                    return lat, lng
+            except Exception:
+                pass
+    return None, None
+
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     R = 6371000.0
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
@@ -154,14 +200,6 @@ def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
     a = (math.sin(delta_phi / 2.0) ** 2 +
          math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2.0) ** 2)
     return R * (2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a)))
-
-def calculate_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    try:
-        if HAS_GEOPY:
-            return geodesic((lat1, lon1), (lat2, lon2)).meters
-        return haversine_distance(lat1, lon1, lat2, lon2)
-    except Exception:
-        return float('inf')
 
 def resolve_column(df: pd.DataFrame, possible_names: List[str]) -> Optional[str]:
     if df is None or df.empty:
@@ -224,7 +262,7 @@ def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str,
             nn = normalize_cambodian_text(val)
             norm_names.append(nn)
             name_variants_list.append(extract_name_variants(val))
-            if len(nn) >= 4 and nn not in name_map:
+            if len(nn) >= 4 and strip_generic_words(nn) and nn not in name_map:
                 name_map[nn] = idx
     else:
         norm_names = [""] * len(crm_df)
@@ -256,16 +294,30 @@ def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str,
         "crm_lngs": crm_lngs
     }
 
-GENERIC_STOPWORDS = {
-    'restaurant', 'cafe', 'coffee', 'tea', 'milk', 'pizza', 'burger', 'kitchen',
-    'food', 'shop', 'store', 'bakery', 'bar', 'pub', 'soup', 'noodle', 'noodles',
-    'rice', 'chicken', 'bbq', 'grill', 'house', 'express', 'khmer', 'cambodia',
-    'phnom', 'penh', 'siem', 'reap', 'kampot', 'battambang', 'sihanoukville'
-}
+def build_apify_index(df_apify: Optional[pd.DataFrame], apify_cols: Dict[str, str]) -> Dict[str, Any]:
+    """Pre-index Apify rows by GRID and Google Place ID for fast, accurate candidate selection."""
+    if df_apify is None or df_apify.empty:
+        return {"grid_map": {}, "place_map": {}}
 
-def strip_generic_words(s: str) -> str:
-    tokens = [t for t in s.split() if t not in GENERIC_STOPWORDS]
-    return " ".join(tokens)
+    grid_col = apify_cols.get('grid')
+    url_col = apify_cols.get('url_x')
+
+    grid_map: Dict[str, List[int]] = {}
+    if grid_col and grid_col in df_apify.columns:
+        for idx, val in df_apify[grid_col].items():
+            if pd.notna(val):
+                g = str(val).strip()
+                if g:
+                    grid_map.setdefault(g, []).append(idx)
+
+    place_map: Dict[str, int] = {}
+    if url_col and url_col in df_apify.columns:
+        for idx, val in df_apify[url_col].items():
+            pid = extract_place_id(val)
+            if pid and pid not in place_map:
+                place_map[pid] = idx
+
+    return {"grid_map": grid_map, "place_map": place_map}
 
 def score_pair(v1: str, v2: str, allow_phonetic: bool = False) -> float:
     if not v1 or not v2:
@@ -273,6 +325,7 @@ def score_pair(v1: str, v2: str, allow_phonetic: bool = False) -> float:
     if v1 == v2:
         return 1.0
 
+    # Strip generic stopwords ("cafe", "coffee", "restaurant", etc.) so "Baksey Cafe" != "Dong Tong Cafe"
     d1 = strip_generic_words(v1)
     d2 = strip_generic_words(v2)
     if not d1 or not d2:
@@ -336,18 +389,8 @@ def find_crm_matches(
         return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Normalized Name match"
 
     lead_variants = extract_name_variants(raw_lead_name)
-
-    lead_lat = lead_row.get(lead_cols.get('lat', ''))
-    lead_lng = lead_row.get(lead_cols.get('lng', ''))
-    has_coords = pd.notnull(lead_lat) and pd.notnull(lead_lng)
-    try:
-        if has_coords:
-            lead_lat = float(lead_lat)
-            lead_lng = float(lead_lng)
-            if not (9.0 <= lead_lat <= 15.0 and 102.0 <= lead_lng <= 108.0):
-                has_coords = False
-    except Exception:
-        has_coords = False
+    lead_lat, lead_lng = extract_lead_coords(lead_row, lead_cols)
+    has_coords = (lead_lat is not None) and (lead_lng is not None)
 
     best_score = 0.0
     best_crm_idx: Optional[int] = None
@@ -419,6 +462,60 @@ def find_crm_matches(
             return "P3 — Potential Match", best_score * 100.0, matched_row, f"Name {int(p3_threshold*100)}–{int(p4_threshold*100)-1}% ({match_reason})"
 
     return "No CRM Match", 0.0, None, "No CRM match above threshold"
+
+def find_best_apify_row(
+    lead_row: pd.Series,
+    grid_val: Any,
+    df_apify: Optional[pd.DataFrame],
+    lead_cols: Dict[str, str],
+    apify_cols: Dict[str, str],
+    apify_index: Dict[str, Any]
+) -> Optional[pd.Series]:
+    """Match Apify result using Google Place ID first, then best name/phone match within the same GRID."""
+    if df_apify is None or df_apify.empty:
+        return None
+
+    # 1. Exact Google Place ID match
+    gid_col = lead_cols.get('google_id')
+    if gid_col and pd.notnull(lead_row.get(gid_col)):
+        g_id = str(lead_row.get(gid_col)).strip()
+        if g_id and g_id in apify_index['place_map']:
+            return df_apify.loc[apify_index['place_map'][g_id]]
+
+    # 2. Match by GRID and pick best-scoring candidate (not blindly iloc[0])
+    g_key = str(grid_val).strip()
+    cand_indices = apify_index['grid_map'].get(g_key, [])
+    if cand_indices:
+        if len(cand_indices) == 1:
+            return df_apify.loc[cand_indices[0]]
+
+        lead_norm = normalize_cambodian_text(lead_row.get(lead_cols.get('name', ''), ''))
+        lead_ph = clean_phone(lead_row.get(lead_cols.get('phone', '')))
+        title_col = apify_cols.get('title')
+        phone_col = apify_cols.get('phone')
+
+        best_idx = cand_indices[0]
+        best_sim = -1.0
+        for c_idx in cand_indices:
+            c_row = df_apify.loc[c_idx]
+            if lead_ph and phone_col and clean_phone(c_row.get(phone_col)) == lead_ph:
+                return c_row
+            c_title = normalize_cambodian_text(c_row.get(title_col, '')) if title_col else ""
+            sim = score_pair(lead_norm, c_title, allow_phonetic=True) if (lead_norm and c_title) else 0.0
+            if sim > best_sim:
+                best_sim = sim
+                best_idx = c_idx
+        return df_apify.loc[best_idx]
+
+    # 3. Fallback: input_url substring match
+    if apify_cols.get('input_url'):
+        lead_name_str = str(lead_row.get(lead_cols.get('name', ''), '')).strip().lower()
+        if len(lead_name_str) >= 4:
+            matched_rows = df_apify[df_apify[apify_cols['input_url']].astype(str).str.lower().str.contains(re.escape(lead_name_str), na=False)]
+            if not matched_rows.empty:
+                return matched_rows.iloc[0]
+
+    return None
 
 def validate_apify_status(
     apify_row: Optional[pd.Series],
@@ -621,10 +718,12 @@ with tab1:
                         'grid': resolve_column(df_leads, ['GRID', 'Lead ID', 'Id']),
                         'name': resolve_column(df_leads, ['Company / Account', 'Company', 'Lead Name', 'Name']),
                         'phone': resolve_column(df_leads, ['Phone', 'Telephone', 'Mobile']),
+                        'google_id': resolve_column(df_leads, ['google_id', 'google_platform_id', 'Place ID']),
                         'street': resolve_column(df_leads, ['Street / Street No.', 'Street', 'Address']),
                         'sangkat': resolve_column(df_leads, ['Sangkat / Khan / Province', 'Sangkat', 'District', 'City']),
-                        'lat': resolve_column(df_leads, ['Coordinates (Latitude)', 'Latitude', 'Lat']),
-                        'lng': resolve_column(df_leads, ['Coordinates (Longitude)', 'Longitude', 'Lng'])
+                        'lat': resolve_column(df_leads, ['Coordinates (Latitude)', 'google_latitude', 'Latitude', 'Lat']),
+                        'lng': resolve_column(df_leads, ['Coordinates (Longitude)', 'google_longitude', 'Longitude', 'Lng']),
+                        'combined_coords': resolve_column(df_leads, ['google_coordinates', 'egets_coordinates'])
                     }
 
                     crm_cols = {
@@ -644,11 +743,15 @@ with tab1:
                     if df_apify is not None:
                         apify_cols = {
                             'grid': resolve_column(df_apify, ['GRID', 'lead_grid', 'Input_GRID']),
+                            'title': resolve_column(df_apify, ['title', 'name', 'Company Name']),
+                            'phone': resolve_column(df_apify, ['phone', 'Phone']),
+                            'url_x': resolve_column(df_apify, ['url_x', 'url', 'google_link']),
                             'input_url': resolve_column(df_apify, ['inputStartUrl', 'inputUrl', 'searchUrl', 'url', 'input_url', 'startUrl', 'query', 'url/url', 'input/url', 'Search Query']),
                             'category': resolve_column(df_apify, ['categoryName', 'category']),
                             'perm_closed': resolve_column(df_apify, ['permanentlyClosed', 'permanently_closed']),
                             'temp_closed': resolve_column(df_apify, ['temporarilyClosed', 'temporarily_closed'])
                         }
+                    apify_index = build_apify_index(df_apify, apify_cols)
 
                     results = []
                     for idx, lead_row in df_leads.iterrows():
@@ -668,19 +771,9 @@ with tab1:
                         matched_crm_grid = match_acc.get(crm_cols.get('grid', ''), '') if match_acc is not None else ""
 
                         if crm_label == "No CRM Match":
-                            apify_match_row = None
-                            if df_apify is not None:
-                                matched_rows = pd.DataFrame()
-                                if apify_cols.get('grid'):
-                                    matched_rows = df_apify[df_apify[apify_cols['grid']].astype(str) == str(grid_val)]
-                                if matched_rows.empty and apify_cols.get('input_url'):
-                                    lead_name_str = str(lead_row.get(lead_cols.get('name', ''), '')).lower()
-                                    if lead_name_str:
-                                        matched_rows = df_apify[df_apify[apify_cols['input_url']].astype(str).str.lower().str.contains(re.escape(lead_name_str), na=False)]
-
-                                if not matched_rows.empty:
-                                    apify_match_row = matched_rows.iloc[0]
-
+                            apify_match_row = find_best_apify_row(
+                                lead_row, grid_val, df_apify, lead_cols, apify_cols, apify_index
+                            )
                             apify_label, apify_reason = validate_apify_status(apify_match_row, apify_cols, valid_categories_list)
                             final_label = apify_label
                             reason = apify_reason
