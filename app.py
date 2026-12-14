@@ -233,6 +233,47 @@ def filter_cambodia_crm(crm_df: pd.DataFrame, crm_cols: Dict[str, str], country_
         mask &= in_kh_box
     return df[mask].reset_index(drop=True)
 
+
+BRANCH_LANDMARK_TOKENS = {
+    'ifl', 'bkk', 'bkk1', 'bkk2', 'bkk3', 'tk', 'ttp', 'rupp', 'ocic',
+    'aeon', 'aeon1', 'aeon2', 'aeon3', 'eden', 'bridge', 'kramuon', 'sar',
+    'angkor', 'apsara', 'takhmao', 'kampot', 'bavet', 'poipet', 'olympia',
+    'kbal', 'thnal', 'chbar', 'ampov', 'boeng', 'snor', 'sen', 'sok'
+}
+
+def extract_brand_branch_key(text: Any) -> str:
+    """Extract a clean '(brand, branch)' signature for bilingual chains with CJK subtitles.
+    Example:
+      'Hero Tea - 英歌魂 IFL' -> 'hero tea|ifl'
+      'Hero Tea-英歌魂潮汕功夫奶茶 (IFL)' -> 'hero tea|ifl'
+    """
+    if pd.isna(text) or text is None:
+        return ""
+    s = str(text).strip().replace("’", "'").replace("‘", "'").replace("（", "(").replace("）", ")")
+    if not s:
+        return ""
+
+    paren_parts = re.findall(r'\(([^)]+)\)', s)
+    no_paren = re.sub(r'\([^)]*\)', ' ', s).strip()
+
+    # English tokens outside parentheses
+    eng_tokens = [t for t in re.findall(r'[a-zA-Z0-9]+', no_paren.lower()) if t not in {'co', 'ltd', 'inc', 'cambodia', 'kh', 'branch'}]
+    branch = ""
+    brand_tokens = eng_tokens
+
+    if paren_parts:
+        raw_branch = normalize_cambodian_text(paren_parts[-1])
+        if raw_branch:
+            branch = raw_branch
+    elif len(eng_tokens) >= 2 and eng_tokens[-1] in BRANCH_LANDMARK_TOKENS:
+        branch = eng_tokens[-1]
+        brand_tokens = eng_tokens[:-1]
+
+    brand_clean = " ".join(brand_tokens).strip()
+    if len(brand_clean) >= 4 and len(branch) >= 2:
+        return f"{brand_clean}|{branch}"
+    return ""
+
 def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str, Any]:
     """Pre-index CRM data (GRID, Phone, Normalized Name, Name Variants, Spatial KDTree)."""
     grid_col = crm_cols.get('grid')
@@ -259,6 +300,7 @@ def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str,
     norm_names: List[str] = []
     name_variants_list: List[List[str]] = []
     name_map: Dict[str, int] = {}
+    brand_branch_map: Dict[str, int] = {}
     if name_col and name_col in crm_df.columns:
         for idx, val in crm_df[name_col].items():
             nn = normalize_cambodian_text(val)
@@ -266,6 +308,9 @@ def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str,
             name_variants_list.append(extract_name_variants(val))
             if len(nn) >= 4 and strip_generic_words(nn) and nn not in name_map:
                 name_map[nn] = idx
+            bb_key = extract_brand_branch_key(val)
+            if bb_key and bb_key not in brand_branch_map:
+                brand_branch_map[bb_key] = idx
     else:
         norm_names = [""] * len(crm_df)
         name_variants_list = [[] for _ in range(len(crm_df))]
@@ -288,6 +333,7 @@ def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str,
         "grid_map": grid_map,
         "phone_map": phone_map,
         "name_map": name_map,
+        "brand_branch_map": brand_branch_map,
         "norm_names": norm_names,
         "name_variants": name_variants_list,
         "kd_tree": kd_tree,
@@ -381,6 +427,7 @@ def find_crm_matches(
         return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], f"Exact Phone match ({lead_phone})"
 
     # 3. High-speed O(1) Normalized Full-Name match (ignores brackets/hyphens)
+    # Fixes "Coffee Plus - Angkor" vs "Coffee Plus (Angkor)"
     raw_lead_name = lead_row.get(lead_cols.get('name', ''), '')
     lead_name = normalize_cambodian_text(raw_lead_name)
     if not lead_name:
@@ -389,6 +436,13 @@ def find_crm_matches(
     if len(lead_name) >= 5 and lead_name in crm_index['name_map']:
         crm_idx = crm_index['name_map'][lead_name]
         return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Normalized Name match"
+
+    # 3b. High-speed O(1) Brand + Branch signature match
+    # Catches "Hero Tea - 英歌魂 IFL" == "Hero Tea-英歌魂潮汕功夫奶茶 (IFL)"
+    bb_lead_key = extract_brand_branch_key(raw_lead_name)
+    if bb_lead_key and bb_lead_key in crm_index.get('brand_branch_map', {}):
+        crm_idx = crm_index['brand_branch_map'][bb_lead_key]
+        return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Brand + Branch match"
 
     lead_variants = extract_name_variants(raw_lead_name)
     lead_lat, lead_lng = extract_lead_coords(lead_row, lead_cols)
@@ -420,6 +474,7 @@ def find_crm_matches(
             if not crm_name:
                 continue
 
+            # Compare full names + bilingual/core brand variants
             allow_phonetic = (dist_m <= radius_meters)
             score = score_pair(lead_name, crm_name, allow_phonetic=allow_phonetic)
 
@@ -442,7 +497,7 @@ def find_crm_matches(
             else:
                 reason_detail = f"Proximity ({int(dist_m)}m)"
 
-            # Rule B: Local radius check (<= proximity_radius, default 150m)
+            # Rule B: Local radius check (<= proximity_radius)
             if dist_m <= radius_meters:
                 if score > best_score:
                     best_score = score
@@ -476,12 +531,14 @@ def find_best_apify_row(
     if df_apify is None or df_apify.empty:
         return None
 
+    # 1. Exact Google Place ID match
     gid_col = lead_cols.get('google_id')
     if gid_col and pd.notnull(lead_row.get(gid_col)):
         g_id = str(lead_row.get(gid_col)).strip()
         if g_id and g_id in apify_index['place_map']:
             return df_apify.loc[apify_index['place_map'][g_id]]
 
+    # 2. Match by GRID and pick best-scoring candidate (not blindly iloc[0])
     g_key = str(grid_val).strip()
     cand_indices = apify_index['grid_map'].get(g_key, [])
     if cand_indices:
@@ -506,6 +563,7 @@ def find_best_apify_row(
                 best_idx = c_idx
         return df_apify.loc[best_idx]
 
+    # 3. Fallback: input_url substring match
     if apify_cols.get('input_url'):
         lead_name_str = str(lead_row.get(lead_cols.get('name', ''), '')).strip().lower()
         if len(lead_name_str) >= 4:
