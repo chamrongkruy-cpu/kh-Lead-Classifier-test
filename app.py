@@ -543,4 +543,326 @@ default_categories = [
     "珍珠奶茶", "珍珠奶茶店", "糕餅店", "海鲜", "烧烤吧", "猫咪咖啡馆"
 ]
 fnb_categories_input = st.sidebar.text_area("Eligible F&B Categories", ", ".join(default_categories))
-valid_categories
+valid_categories_list = [c.strip().lower() for c in fnb_categories_input.split(",") if c.strip()]
+
+st.markdown('<p class="main-title">🎯 Sales Ops · Lead Classifier</p>', unsafe_allow_html=True)
+st.markdown('<p class="sub-title"><b>Delivery Hero / foodpanda Cambodia</b> · Digital Sales APAC — Phnom Penh & Provinces</p>', unsafe_allow_html=True)
+
+if APP_PASSWORD:
+    pwd_input = st.sidebar.text_input("🔑 App Password", type="password")
+    if pwd_input != APP_PASSWORD:
+        st.info("🔒 Please enter the correct password in the sidebar to access the classifier tool.")
+        st.stop()
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "📊 Classify Leads",
+    "🔗 Generate Apify URLs & Add GRID",
+    "🏢 SF Account Audit",
+    "📖 How to Use"
+])
+
+with tab1:
+    with st.expander("📎 How to get your files — click to expand", expanded=False):
+        exp_col1, exp_col2 = st.columns(2)
+        with exp_col1:
+            st.markdown("**Step 1 · Leads file (Salesforce)**")
+            st.link_button(
+                "Open Leads Report →",
+                "https://deliveryhero.lightning.force.com/lightning/r/Report/00ObO000008clm5UAA/view?",
+                use_container_width=True
+            )
+        with exp_col2:
+            st.markdown("**Step 2 · CRM Export (Salesforce)**")
+            st.link_button(
+                "Open Cambodia CRM Report →",
+                "https://deliveryhero.lightning.force.com/lightning/r/Report/00ObO000008cmAHUAY/view?queryScope=userFolders",
+                use_container_width=True
+            )
+        st.info(
+            "🔗 **For Apify Results:** go to the **Generate Apify URLs** tab → "
+            "Step 1 generates your URLs + paste into Apify + Step 2 adds the GRID column to your Apify export automatically."
+        )
+
+    st.subheader("1. Upload Input Files")
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        leads_file = st.file_uploader("1️⃣ SF Leads File (.xlsx / .csv)", type=["xlsx", "csv"], key="leads")
+    with col2:
+        apify_file = st.file_uploader("2️⃣ Apify Results File (.xlsx / .csv)", type=["xlsx", "csv"], key="apify")
+        if 'enriched_apify_df' in st.session_state:
+            st.success("✅ Target file auto-loaded from Tab 2!")
+        elif 'generated_urls_df' in st.session_state:
+            st.info("ℹ️ Generated URLs auto-loaded from Tab 2.")
+    with col3:
+        crm_file = st.file_uploader("3️⃣ CRM All Accounts (.xlsx / .csv)", type=["xlsx", "csv"], key="crm")
+
+    if st.button("🚀 Run Lead Classification", type="primary", use_container_width=True):
+        if not leads_file or not crm_file:
+            st.error("Please upload at least the **Leads File** and the **CRM All Accounts File** to proceed.")
+        else:
+            with st.spinner("Classifying leads..."):
+                try:
+                    df_leads = pd.read_excel(leads_file) if leads_file.name.endswith('.xlsx') else pd.read_csv(leads_file, low_memory=False)
+                    df_crm = pd.read_excel(crm_file) if crm_file.name.endswith('.xlsx') else pd.read_csv(crm_file, low_memory=False)
+
+                    df_apify = None
+                    if 'enriched_apify_df' in st.session_state:
+                        df_apify = st.session_state['enriched_apify_df']
+                    elif apify_file:
+                        df_apify = pd.read_excel(apify_file) if apify_file.name.endswith('.xlsx') else pd.read_csv(apify_file, low_memory=False)
+                    elif 'generated_urls_df' in st.session_state:
+                        df_apify = st.session_state['generated_urls_df']
+
+                    if df_apify is not None and 'countryCode' in df_apify.columns and country_filter:
+                        df_apify = df_apify[df_apify['countryCode'].astype(str).str.upper() == country_filter.upper()].copy()
+
+                    lead_cols = {
+                        'grid': resolve_column(df_leads, ['GRID', 'Lead ID', 'Id']),
+                        'name': resolve_column(df_leads, ['Company / Account', 'Company', 'Lead Name', 'Name']),
+                        'phone': resolve_column(df_leads, ['Phone', 'Telephone', 'Mobile']),
+                        'street': resolve_column(df_leads, ['Street / Street No.', 'Street', 'Address']),
+                        'sangkat': resolve_column(df_leads, ['Sangkat / Khan / Province', 'Sangkat', 'District', 'City']),
+                        'lat': resolve_column(df_leads, ['Coordinates (Latitude)', 'Latitude', 'Lat']),
+                        'lng': resolve_column(df_leads, ['Coordinates (Longitude)', 'Longitude', 'Lng'])
+                    }
+
+                    crm_cols = {
+                        'grid': resolve_column(df_crm, ['GRID', 'Account ID', 'Id']),
+                        'backend_id': resolve_column(df_crm, ['Backend ID']),
+                        'name': resolve_column(df_crm, ['Account Name', 'Name']),
+                        'phone': resolve_column(df_crm, ['Phone', 'Telephone', 'Mobile']),
+                        'sangkat': resolve_column(df_crm, ['Sangkat / Khan', 'Sangkat', 'District']),
+                        'lat': resolve_column(df_crm, ['Coordinates (Latitude)', 'Latitude', 'Lat']),
+                        'lng': resolve_column(df_crm, ['Coordinates (Longitude)', 'Longitude', 'Lng'])
+                    }
+
+                    df_crm = filter_cambodia_crm(df_crm, crm_cols, country_filter)
+                    crm_index = build_crm_index(df_crm, crm_cols)
+
+                    apify_cols = {}
+                    if df_apify is not None:
+                        apify_cols = {
+                            'grid': resolve_column(df_apify, ['GRID', 'lead_grid', 'Input_GRID']),
+                            'input_url': resolve_column(df_apify, ['inputStartUrl', 'inputUrl', 'searchUrl', 'url', 'input_url', 'startUrl', 'query', 'url/url', 'input/url', 'Search Query']),
+                            'category': resolve_column(df_apify, ['categoryName', 'category']),
+                            'perm_closed': resolve_column(df_apify, ['permanentlyClosed', 'permanently_closed']),
+                            'temp_closed': resolve_column(df_apify, ['temporarilyClosed', 'temporarily_closed'])
+                        }
+
+                    results = []
+                    for idx, lead_row in df_leads.iterrows():
+                        grid_val = lead_row.get(lead_cols.get('grid', ''), f"GRID_{idx}")
+
+                        crm_label, score, match_acc, match_reason = find_crm_matches(
+                            lead_row, df_crm, lead_cols, crm_cols, crm_index,
+                            radius_meters=proximity_radius,
+                            p4_threshold=p4_threshold,
+                            p3_threshold=p3_threshold,
+                            city_branch_radius_meters=city_branch_radius
+                        )
+
+                        final_label = crm_label
+                        reason = match_reason
+                        matched_crm_name = match_acc.get(crm_cols.get('name', ''), '') if match_acc is not None else ""
+                        matched_crm_grid = match_acc.get(crm_cols.get('grid', ''), '') if match_acc is not None else ""
+
+                        if crm_label == "No CRM Match":
+                            apify_match_row = None
+                            if df_apify is not None:
+                                matched_rows = pd.DataFrame()
+                                if apify_cols.get('grid'):
+                                    matched_rows = df_apify[df_apify[apify_cols['grid']].astype(str) == str(grid_val)]
+                                if matched_rows.empty and apify_cols.get('input_url'):
+                                    lead_name_str = str(lead_row.get(lead_cols.get('name', ''), '')).lower()
+                                    if lead_name_str:
+                                        matched_rows = df_apify[df_apify[apify_cols['input_url']].astype(str).str.lower().str.contains(re.escape(lead_name_str), na=False)]
+
+                                if not matched_rows.empty:
+                                    apify_match_row = matched_rows.iloc[0]
+
+                            apify_label, apify_reason = validate_apify_status(apify_match_row, apify_cols, valid_categories_list)
+                            final_label = apify_label
+                            reason = apify_reason
+
+                        res_row = lead_row.to_dict()
+                        res_row['Final Classification'] = final_label
+                        res_row['Classification Reason'] = reason
+                        res_row['Match Score (%)'] = round(score, 1)
+                        res_row['Matched CRM Account Name'] = matched_crm_name
+                        res_row['Matched CRM GRID'] = matched_crm_grid
+                        results.append(res_row)
+
+                    out_df = pd.DataFrame(results)
+
+                    st.divider()
+                    st.subheader("Classification Results Summary")
+
+                    m1, m2, m3, m4, m5 = st.columns(5)
+                    m1.metric("Total Leads", len(out_df))
+                    m2.metric("✅ P1 — New", len(out_df[out_df['Final Classification'] == "P1 — New"]))
+                    m3.metric("🔴 P4 — Duplicate", len(out_df[out_df['Final Classification'] == "P4 — Duplicate"]))
+                    m4.metric("🟡 P3 — Potential", len(out_df[out_df['Final Classification'] == "P3 — Potential Match"]))
+                    m5.metric("⚪ P2 / Closed", len(out_df[out_df['Final Classification'].isin(["P2 — Please Check", "Business Closed", "Wrong Target Group"])]))
+
+                    st.dataframe(out_df, use_container_width=True)
+
+                    excel_bytes = export_to_excel(out_df)
+                    st.download_button(
+                        label="📥 Download Excel Report",
+                        data=excel_bytes,
+                        file_name="Cambodia_Classified_Leads_Report.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary"
+                    )
+
+                except Exception as e:
+                    st.error(f"Error during classification: {str(e)}")
+
+with tab2:
+    st.markdown("## Step 1 · Generate URLs")
+    st.caption("Upload your leads file to generate search URLs for Apify.")
+
+    step1_file = st.file_uploader("Upload leads file (.xlsx or .csv)", type=["xlsx", "csv"], key="step1_upload")
+
+    if step1_file:
+        df_step1 = pd.read_excel(step1_file) if step1_file.name.endswith('.xlsx') else pd.read_csv(step1_file)
+
+        grid_col = resolve_column(df_step1, ['GRID', 'Lead ID', 'Id'])
+        name_col = resolve_column(df_step1, ['Company / Account', 'Company', 'Lead Name', 'Name'])
+        sangkat_col = resolve_column(df_step1, ['Sangkat / Khan / Province', 'Sangkat', 'District', 'City', 'Street'])
+
+        if name_col:
+            generated_data = []
+            for idx, row in df_step1.iterrows():
+                grid_val = row.get(grid_col, f"GRID_{idx}") if grid_col else f"GRID_{idx}"
+                name_val = str(row.get(name_col, '')).strip()
+
+                sangkat_raw = row.get(sangkat_col, '') if sangkat_col else ""
+                sangkat_val = "" if pd.isna(sangkat_raw) or str(sangkat_raw).lower() == 'nan' else str(sangkat_raw).strip()
+
+                full_query = f"{name_val} {sangkat_val} Cambodia".strip()
+                full_query = re.sub(r'\s+', ' ', full_query)
+
+                encoded_q = urllib.parse.quote(full_query)
+                google_url = f"https://www.google.com/maps/search/?api=1&query={encoded_q}"
+
+                generated_data.append({
+                    "GRID": grid_val,
+                    "Company Name": name_val,
+                    "Search Query": full_query,
+                    "url": google_url
+                })
+
+            df_generated = pd.DataFrame(generated_data)
+            st.session_state['generated_urls_df'] = df_generated
+            st.success(f"Generated {len(df_generated)} URLs.")
+            st.dataframe(df_generated, use_container_width=True)
+
+            generated_targets_text = "\n".join(df_generated["url"].tolist())
+            st.text_area("Generated targets", value=generated_targets_text, height=200)
+
+            csv_data = df_generated.to_csv(index=False).encode('utf-8')
+            st.download_button(
+                "📥 Download Generated URLs CSV (Upload to Apify)",
+                data=csv_data,
+                file_name="Apify_Generated_URLs.csv",
+                mime="text/csv",
+                type="primary"
+            )
+
+    st.divider()
+    st.markdown("## Step 2 · Add GRID to your Apify Export")
+    st.caption("After running Apify, upload your export here. The tool matches each row via `inputStartUrl` and adds a `GRID` column.")
+
+    if 'generated_urls_df' in st.session_state:
+        num_grids = len(st.session_state['generated_urls_df'])
+        st.success(f"✅ {num_grids} GRIDs ready from Step 1 above.")
+
+    with st.expander("📂 Upload URL CSV (if you generated URLs in a previous session)", expanded=False):
+        prev_url_file = st.file_uploader("Upload URL CSV file", type=["csv", "xlsx"], key="prev_urls")
+        if prev_url_file:
+            st.session_state['generated_urls_df'] = pd.read_excel(prev_url_file) if prev_url_file.name.endswith('.xlsx') else pd.read_csv(prev_url_file)
+            st.success("Successfully loaded reference URL CSV!")
+
+    apify_export_file = st.file_uploader("Upload Apify export (.csv or .xlsx)", type=["csv", "xlsx"], key="apify_export")
+
+    if apify_export_file:
+        if 'generated_urls_df' in st.session_state:
+            df_gen_urls = st.session_state['generated_urls_df']
+            df_apify_raw = pd.read_excel(apify_export_file) if apify_export_file.name.endswith('.xlsx') else pd.read_csv(apify_export_file)
+
+            input_url_col = resolve_column(df_apify_raw, ['inputStartUrl', 'inputUrl', 'searchUrl', 'url', 'input_url', 'startUrl', 'query', 'url/url', 'input/url', 'Search Query'])
+
+            if input_url_col:
+                gen_url_col = resolve_column(df_gen_urls, ['url', 'Google Maps Search URL', 'Search Query'])
+                gen_grid_col = resolve_column(df_gen_urls, ['GRID'])
+
+                if gen_url_col and gen_grid_col:
+                    merged_df = pd.merge(
+                        df_apify_raw,
+                        df_gen_urls[[gen_url_col, gen_grid_col]],
+                        left_on=input_url_col,
+                        right_on=gen_url_col,
+                        how='left'
+                    )
+                    st.session_state['enriched_apify_df'] = merged_df
+                    st.success("Successfully matched and added GRID column!")
+                    st.dataframe(merged_df, use_container_width=True)
+
+                    enriched_csv = merged_df.to_csv(index=False).encode('utf-8')
+                    st.download_button(
+                        "📥 Download Enriched Apify Export with GRID",
+                        data=enriched_csv,
+                        file_name="Apify_Export_With_GRID.csv",
+                        mime="text/csv",
+                        type="primary"
+                    )
+                else:
+                    st.error("The reference URLs dataframe is missing the 'url' or 'GRID' column.")
+            else:
+                st.error("Could not find `inputStartUrl` in the uploaded Apify export file.")
+        else:
+            st.warning("Please upload or generate URLs first before attaching GRID to Apify export.")
+
+with tab3:
+    st.subheader("🏢 Salesforce CRM Internal Duplicate Audit")
+    crm_audit_file = st.file_uploader("Upload CRM Accounts File", type=["xlsx", "csv"], key="crm_audit")
+
+    if crm_audit_file and st.button("Run Internal Audit"):
+        df_audit = pd.read_excel(crm_audit_file) if crm_audit_file.name.endswith('.xlsx') else pd.read_csv(crm_audit_file)
+        name_col = resolve_column(df_audit, ['Account Name', 'Name', 'Company'])
+
+        if name_col and HAS_RAPIDFUZZ:
+            duplicates = []
+            records = df_audit.head(400).to_dict('records')
+            for i in range(len(records)):
+                for j in range(i + 1, len(records)):
+                    r1, r2 = records[i], records[j]
+                    n1, n2 = normalize_cambodian_text(r1.get(name_col)), normalize_cambodian_text(r2.get(name_col))
+                    if n1 and n2:
+                        score = fuzz.token_set_ratio(n1, n2) / 100.0
+                        if score >= p4_threshold:
+                            duplicates.append({
+                                "Account 1": r1.get(name_col),
+                                "Account 2": r2.get(name_col),
+                                "Similarity Score (%)": round(score * 100.0, 1)
+                            })
+            if duplicates:
+                st.warning(f"Found {len(duplicates)} duplicate pairs!")
+                st.dataframe(pd.DataFrame(duplicates), use_container_width=True)
+            else:
+                st.success("No duplicates found above threshold.")
+
+with tab4:
+    st.markdown("""
+    ### 📖 Cambodian Lead Classifier Guide
+
+    #### Classification Definitions
+- **P1 — New:** No CRM match, Apify-confirmed restaurant
+- **P2 — Please Check:** No Apify result or no category found
+- **P3 — Potential Match:** Name similarity 0.50–0.74 at same location
+- **P4 — Duplicate:** Name similarity ≥ 0.75 or exact GRID/Phone/Branch match
+- **Business Closed:** Google confirms permanently or temporarily closed
+- **Wrong Target Group:** Google Maps category is not food-delivery eligible
+    """)
