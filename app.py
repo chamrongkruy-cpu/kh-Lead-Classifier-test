@@ -22,11 +22,10 @@ except ImportError:
     HAS_GEOPY = False
 
 try:
-    from shapely.geometry import Point, Polygon
-    from shapely.wkt import loads as load_wkt
-    HAS_SHAPELY = True
+    from scipy.spatial import cKDTree
+    HAS_SCIPY = True
 except ImportError:
-    HAS_SHAPELY = False
+    HAS_SCIPY = False
 
 try:
     from openpyxl import Workbook
@@ -78,21 +77,27 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 def normalize_cambodian_text(text: Any) -> str:
+    """Normalize English/Khmer/Chinese store names, stripping brackets, hyphens, and noise words."""
     if pd.isna(text) or text is None:
         return ""
     s = str(text).strip().lower()
     if not s:
         return ""
 
+    # Normalize curly quotes and full-width brackets
+    s = s.replace("’", "'").replace("‘", "'").replace("（", "(").replace("）", ")")
+
     noise_patterns = [
         r'\bco\.?,?\s*ltd\.?\b', r'\bco\.?,?\s*ltd\b', r'\binc\.?\b',
         r'\bexpress\b', r'\bcambodia\b', r'\bphnom\s*penh\b',
-        r'\bkhmer\b', r'\benterprise\b', r'\bgroup\b'
+        r'\bkhmer\b', r'\benterprise\b', r'\bgroup\b', r'\bbranch\b'
     ]
     for pattern in noise_patterns:
-        s = re.sub(pattern, '', s, flags=re.IGNORECASE)
+        s = re.sub(pattern, ' ', s, flags=re.IGNORECASE)
 
-    s = re.sub(r'[^\w\s\u1780-\u17ff]', ' ', s)
+    # Replace -, (, ), /, | and punctuation with single spaces
+    # e.g., "Coffee Plus - Angkor" & "Coffee Plus (Angkor)" -> "coffee plus angkor"
+    s = re.sub(r'[^\w\s\u1780-\u17ff\u4e00-\u9fff]', ' ', s)
     return re.sub(r'\s+', ' ', s).strip()
 
 def clean_phone(val: Any) -> str:
@@ -131,22 +136,96 @@ def resolve_column(df: pd.DataFrame, possible_names: List[str]) -> Optional[str]
             return cols_lower[nl]
     return None
 
+def filter_cambodia_crm(crm_df: pd.DataFrame, crm_cols: Dict[str, str], country_code: str = "KH") -> pd.DataFrame:
+    """Filter out non-Cambodia rows (e.g., MMR-, LAO-) to save RAM and avoid false matches."""
+    if crm_df.empty or not country_code or country_code.upper() != "KH":
+        return crm_df
+    df = crm_df.copy()
+    mask = pd.Series(True, index=df.index)
+    be_col = crm_cols.get('backend_id')
+    if be_col and be_col in df.columns:
+        be_vals = df[be_col].fillna('').astype(str).str.upper()
+        mask &= ~be_vals.str.startswith(('MMR-', 'LAO-', 'MYA-'))
+    lat_col = crm_cols.get('lat')
+    lng_col = crm_cols.get('lng')
+    if lat_col and lng_col and lat_col in df.columns and lng_col in df.columns:
+        lats = pd.to_numeric(df[lat_col], errors='coerce')
+        lngs = pd.to_numeric(df[lng_col], errors='coerce')
+        has_geo = lats.notna() & lngs.notna()
+        in_kh_box = (~has_geo) | (lats.between(9.0, 15.0) & lngs.between(102.0, 108.0))
+        mask &= in_kh_box
+    return df[mask].reset_index(drop=True)
+
 def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str, Any]:
-    """Pre-index CRM data for fast lookups."""
+    """Pre-index CRM data (GRID, Phone, Normalized Name, Spatial KDTree) for O(1) / fast matching."""
     grid_col = crm_cols.get('grid')
     phone_col = crm_cols.get('phone')
-    
-    grid_set = set(crm_df[grid_col].dropna().astype(str).str.strip().str.upper()) if grid_col and grid_col in crm_df.columns else set()
-    
-    phone_set = set()
+    name_col = crm_cols.get('name')
+    lat_col = crm_cols.get('lat')
+    lng_col = crm_cols.get('lng')
+
+    grid_map: Dict[str, int] = {}
+    if grid_col and grid_col in crm_df.columns:
+        for idx, val in crm_df[grid_col].items():
+            if pd.notna(val):
+                g = str(val).strip().upper()
+                if g and g not in grid_map:
+                    grid_map[g] = idx
+
+    phone_map: Dict[str, int] = {}
     if phone_col and phone_col in crm_df.columns:
-        phone_set = set(crm_df[phone_col].apply(clean_phone).dropna())
-        phone_set.discard("")
-        
+        for idx, val in crm_df[phone_col].items():
+            ph = clean_phone(val)
+            if len(ph) >= 8 and ph not in phone_map:
+                phone_map[ph] = idx
+
+    norm_names: List[str] = []
+    name_map: Dict[str, int] = {}
+    if name_col and name_col in crm_df.columns:
+        for idx, val in crm_df[name_col].items():
+            nn = normalize_cambodian_text(val)
+            norm_names.append(nn)
+            if len(nn) >= 4 and nn not in name_map:
+                name_map[nn] = idx
+    else:
+        norm_names = [""] * len(crm_df)
+
+    kd_tree = None
+    geo_row_indices = np.array([], dtype=int)
+    crm_lats = np.full(len(crm_df), np.nan)
+    crm_lngs = np.full(len(crm_df), np.nan)
+
+    if lat_col and lng_col and lat_col in crm_df.columns and lng_col in crm_df.columns:
+        crm_lats = pd.to_numeric(crm_df[lat_col], errors='coerce').to_numpy()
+        crm_lngs = pd.to_numeric(crm_df[lng_col], errors='coerce').to_numpy()
+        valid_mask = (~np.isnan(crm_lats)) & (~np.isnan(crm_lngs)) & (crm_lats >= 9.0) & (crm_lats <= 15.0) & (crm_lngs >= 102.0) & (crm_lngs <= 108.0)
+        geo_row_indices = np.where(valid_mask)[0]
+        if HAS_SCIPY and len(geo_row_indices) > 0:
+            coords_rad = np.radians(np.column_stack((crm_lats[geo_row_indices], crm_lngs[geo_row_indices])))
+            kd_tree = cKDTree(coords_rad)
+
     return {
-        "grids": grid_set,
-        "phones": phone_set
+        "grid_map": grid_map,
+        "phone_map": phone_map,
+        "name_map": name_map,
+        "norm_names": norm_names,
+        "kd_tree": kd_tree,
+        "geo_row_indices": geo_row_indices,
+        "crm_lats": crm_lats,
+        "crm_lngs": crm_lngs
     }
+
+def score_name_similarity(name1: str, name2: str) -> float:
+    if not name1 or not name2:
+        return 0.0
+    if name1 == name2:
+        return 1.0
+    if HAS_RAPIDFUZZ:
+        return max(
+            fuzz.token_set_ratio(name1, name2),
+            fuzz.token_sort_ratio(name1, name2)
+        ) / 100.0
+    return 0.85 if (name1 in name2 or name2 in name1) else 0.0
 
 def find_crm_matches(
     lead_row: pd.Series,
@@ -156,90 +235,103 @@ def find_crm_matches(
     crm_index: Dict[str, Any],
     radius_meters: float = 200.0,
     p4_threshold: float = 0.75,
-    p3_threshold: float = 0.50
+    p3_threshold: float = 0.50,
+    city_branch_radius_meters: float = 5000.0
 ) -> Tuple[str, float, Optional[pd.Series], str]:
     # 1. High-speed O(1) GRID match
     lead_grid = str(lead_row.get(lead_cols.get('grid', ''), '')).strip().upper()
-    if lead_grid and lead_grid in crm_index['grids']:
-        grid_col = crm_cols.get('grid')
-        matched = crm_df[crm_df[grid_col].astype(str).str.strip().str.upper() == lead_grid] if grid_col else None
-        match_row = matched.iloc[0] if matched is not None and not matched.empty else None
-        return "P4 — Duplicate", 100.0, match_row, f"Exact GRID match ({lead_grid})"
+    if lead_grid and lead_grid in crm_index['grid_map']:
+        crm_idx = crm_index['grid_map'][lead_grid]
+        return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], f"Exact GRID match ({lead_grid})"
 
     # 2. High-speed O(1) Phone match
     lead_phone = clean_phone(lead_row.get(lead_cols.get('phone', '')))
-    if lead_phone and lead_phone in crm_index['phones']:
-        phone_col = crm_cols.get('phone')
-        if phone_col:
-            matched = crm_df[crm_df[phone_col].apply(clean_phone) == lead_phone]
-            match_row = matched.iloc[0] if not matched.empty else None
-            return "P4 — Duplicate", 100.0, match_row, f"Exact Phone match ({lead_phone})"
+    if lead_phone and lead_phone in crm_index['phone_map']:
+        crm_idx = crm_index['phone_map'][lead_phone]
+        return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], f"Exact Phone match ({lead_phone})"
 
-    # 3. Text/Name fuzzy proximity matching
-    lead_name = normalize_cambodian_text(lead_row.get(lead_cols.get('name', '')))
+    # 3. High-speed O(1) Normalized Full-Name match (ignores brackets/hyphens)
+    raw_lead_name = lead_row.get(lead_cols.get('name', ''), '')
+    lead_name = normalize_cambodian_text(raw_lead_name)
     if not lead_name:
         return "P2 — Please Check", 0.0, None, "No Apify result or no category found"
 
+    if len(lead_name) >= 5 and lead_name in crm_index['name_map']:
+        crm_idx = crm_index['name_map'][lead_name]
+        return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Normalized Name match"
+
     lead_lat = lead_row.get(lead_cols.get('lat', ''))
     lead_lng = lead_row.get(lead_cols.get('lng', ''))
-    lead_sangkat = normalize_cambodian_text(lead_row.get(lead_cols.get('sangkat', '')))
-
     has_coords = pd.notnull(lead_lat) and pd.notnull(lead_lng)
     try:
         if has_coords:
             lead_lat = float(lead_lat)
             lead_lng = float(lead_lng)
+            if not (9.0 <= lead_lat <= 15.0 and 102.0 <= lead_lng <= 108.0):
+                has_coords = False
     except Exception:
         has_coords = False
 
     best_score = 0.0
-    best_match_row = None
+    best_crm_idx: Optional[int] = None
     match_reason = "No CRM Match"
 
-    for _, crm_row in crm_df.iterrows():
-        crm_lat = crm_row.get(crm_cols.get('lat', ''))
-        crm_lng = crm_row.get(crm_cols.get('lng', ''))
-        crm_sangkat = normalize_cambodian_text(crm_row.get(crm_cols.get('sangkat', '')))
-        
-        in_proximity = False
-        dist_m = float('inf')
+    if has_coords:
+        search_radius = max(radius_meters, city_branch_radius_meters)
+        if crm_index['kd_tree'] is not None:
+            rad = search_radius / 6371000.0
+            tree_hits = crm_index['kd_tree'].query_ball_point(np.radians([lead_lat, lead_lng]), r=rad)
+            candidate_indices = crm_index['geo_row_indices'][tree_hits]
+        else:
+            candidate_indices = crm_index['geo_row_indices']
 
-        if has_coords and pd.notnull(crm_lat) and pd.notnull(crm_lng):
-            try:
-                dist_m = calculate_distance(lead_lat, lead_lng, float(crm_lat), float(crm_lng))
-                if dist_m <= radius_meters:
-                    in_proximity = True
-            except Exception:
-                pass
+        lead_nums = set(re.findall(r'\d{2,}', lead_name))
 
-        if not in_proximity and lead_sangkat and crm_sangkat:
-            if lead_sangkat in crm_sangkat or crm_sangkat in lead_sangkat:
-                in_proximity = True
+        for crm_idx in candidate_indices:
+            c_lat = crm_index['crm_lats'][crm_idx]
+            c_lng = crm_index['crm_lngs'][crm_idx]
+            dist_m = haversine_distance(lead_lat, lead_lng, c_lat, c_lng)
+            if dist_m > search_radius:
+                continue
 
-        if in_proximity:
-            crm_name = normalize_cambodian_text(crm_row.get(crm_cols.get('name', '')))
+            crm_name = crm_index['norm_names'][crm_idx]
             if not crm_name:
                 continue
 
-            if HAS_RAPIDFUZZ:
-                score = max(
-                    fuzz.token_set_ratio(lead_name, crm_name),
-                    fuzz.token_sort_ratio(lead_name, crm_name)
-                ) / 100.0
+            score = score_name_similarity(lead_name, crm_name)
+
+            # Rule A: Ultra-close proximity (<= 50m) + shared brand number (e.g., "555" in Khmer vs English)
+            if dist_m <= 50.0 and lead_nums:
+                crm_nums = set(re.findall(r'\d{2,}', crm_name))
+                if lead_nums & crm_nums:
+                    score = max(score, 0.90)
+                    reason_detail = f"Geo ({int(dist_m)}m) + Brand Number Match"
+                else:
+                    reason_detail = f"Proximity ({int(dist_m)}m)"
             else:
-                score = 1.0 if lead_name == crm_name else (0.6 if lead_name in crm_name else 0.0)
+                reason_detail = f"Proximity ({int(dist_m)}m)"
 
-            if score > best_score:
-                best_score = score
-                best_match_row = crm_row
-                match_reason = f"Proximity ({int(dist_m)}m)" if dist_m < float('inf') else f"Sangkat Match ({crm_sangkat})"
+            # Rule B: Local radius check
+            if dist_m <= radius_meters:
+                if score > best_score:
+                    best_score = score
+                    best_crm_idx = int(crm_idx)
+                    match_reason = reason_detail
+            # Rule C: City-wide branch fallback (<= 5,000m) ONLY when full name+branch similarity >= 90%
+            elif dist_m <= city_branch_radius_meters and score >= 0.90:
+                if score > best_score:
+                    best_score = score
+                    best_crm_idx = int(crm_idx)
+                    match_reason = f"City-wide Branch Match ({int(dist_m)}m)"
 
-    if best_score >= p4_threshold:
-        return "P4 — Duplicate", best_score * 100.0, best_match_row, f"Name ≥ {int(p4_threshold*100)}% at same location ({match_reason})"
-    elif best_score >= p3_threshold:
-        return "P3 — Potential Match", best_score * 100.0, best_match_row, f"Name {int(p3_threshold*100)}–{int(p4_threshold*100)-1}% at same location ({match_reason})"
-    else:
-        return "No CRM Match", 0.0, None, "No CRM match above threshold"
+    if best_crm_idx is not None:
+        matched_row = crm_df.iloc[best_crm_idx]
+        if best_score >= p4_threshold:
+            return "P4 — Duplicate", best_score * 100.0, matched_row, f"Name ≥ {int(p4_threshold*100)}% ({match_reason})"
+        elif best_score >= p3_threshold:
+            return "P3 — Potential Match", best_score * 100.0, matched_row, f"Name {int(p3_threshold*100)}–{int(p4_threshold*100)-1}% ({match_reason})"
+
+    return "No CRM Match", 0.0, None, "No CRM match above threshold"
 
 def validate_apify_status(
     apify_row: Optional[pd.Series],
@@ -249,12 +341,11 @@ def validate_apify_status(
     if apify_row is None:
         return "P2 — Please Check", "No Apify result or no category found"
 
-    # Multi-column category collection
     cat_vals = []
     if apify_cols.get('category') and apify_cols['category'] in apify_row:
-        cat_vals.append(str(apify_row[apify_cols['category']]).lower())
-    
-    # Check additional category/0, category/1 fields if available
+        if pd.notnull(apify_row[apify_cols['category']]):
+            cat_vals.append(str(apify_row[apify_cols['category']]).lower())
+
     for col in apify_row.index:
         if str(col).startswith('categories/') or str(col) in ['categoryName', 'categories']:
             if pd.notnull(apify_row[col]):
@@ -295,7 +386,7 @@ def export_to_excel(df_results: pd.DataFrame) -> bytes:
     ws_all.title = "Classified Leads"
     headers = list(df_results.columns)
     ws_all.append(headers)
-    
+
     for col_num in range(1, len(headers) + 1):
         cell = ws_all.cell(row=1, column=col_num)
         cell.fill = header_fill
@@ -341,26 +432,27 @@ st.sidebar.title("⚙️ Settings")
 country_filter = st.sidebar.text_input("Country Code Filter", "KH")
 p3_threshold = st.sidebar.slider("P3 Potential Match starts at (%)", 40, 80, 50, 5) / 100.0
 p4_threshold = st.sidebar.slider("P4 Duplicate starts at (%)", 60, 95, 75, 5) / 100.0
-proximity_radius = st.sidebar.slider("GPS Proximity Radius (Meters)", 50, 1000, 200, 50)
+proximity_radius = st.sidebar.slider("Local GPS Proximity Radius (Meters)", 50, 1000, 300, 50)
+city_branch_radius = st.sidebar.slider("City-Wide Branch Match Radius (Meters)", 1000, 10000, 5000, 500)
 
 default_categories = [
     # English & General
-    "restaurant", "cafe", "coffee", "bakery", "food", "noodle", "fast food", 
-    "bubble tea", "bistro", "pub", "canteen", "eatery", "diner", "food court", 
-    "food stall", "bar", "dessert", "beverage", "drink", "kitchen", "grill", 
-    "khmer", "asian", "chinese", "japanese", "korean", "thai", "vietnamese", 
-    "indian", "italian", "french", "western", "seafood", "bbq", "barbecue", 
-    "hot pot", "sushi", "ramen", "pizza", "burger", "steak", "chicken", 
-    "rice", "tea", "boba", "ice cream", "pastry", "donut", "sandwich", 
+    "restaurant", "cafe", "coffee", "bakery", "food", "noodle", "fast food",
+    "bubble tea", "bistro", "pub", "canteen", "eatery", "diner", "food court",
+    "food stall", "bar", "dessert", "beverage", "drink", "kitchen", "grill",
+    "khmer", "asian", "chinese", "japanese", "korean", "thai", "vietnamese",
+    "indian", "italian", "french", "western", "seafood", "bbq", "barbecue",
+    "hot pot", "sushi", "ramen", "pizza", "burger", "steak", "chicken",
+    "rice", "tea", "boba", "ice cream", "pastry", "donut", "sandwich",
     "soup", "lok lak", "nom banh chok", "prahok", "kway teow", "deli", "cake",
 
     # Khmer Categories
-    "ភោជនីយដ្ឋាន", "ហាង​កាហ្វេ", "ហាងលក់ភេសជ្ជៈ", "អាហារដ្ឋាន", 
-    "កន្លែង​លក់​​អាហារ", "ផ្ទះបាយ", "អាហារ​​ពេល​ល្ងាច", "ខេធើរីង", 
+    "ភោជនីយដ្ឋាន", "ហាង​កាហ្វេ", "ហាងលក់ភេសជ្ជៈ", "អាហារដ្ឋាន",
+    "កន្លែង​លក់​​អាហារ", "ផ្ទះបាយ", "អាហារ​​ពេល​ល្ងាច", "ខេធើរីង",
     "ហាង​លក់​ការ៉េម", "បា​តូច", "សេវា​ដឹកជញ្ជូន​ភីហ្សា", "ហាង​លក់​បង្អែម",
 
     # Chinese Categories
-    "餐馆", "中餐馆", "烧烤", "火锅", "火锅店", "咖啡", "咖啡店", 
+    "餐馆", "中餐馆", "烧烤", "火锅", "火锅店", "咖啡", "咖啡店",
     "珍珠奶茶", "珍珠奶茶店", "糕餅店", "海鲜", "烧烤吧", "猫咪咖啡馆"
 ]
 fnb_categories_input = st.sidebar.text_area("Eligible F&B Categories", ", ".join(default_categories))
@@ -406,7 +498,7 @@ with tab1:
 
     st.subheader("1. Upload Input Files")
     col1, col2, col3 = st.columns(3)
-    
+
     with col1:
         leads_file = st.file_uploader("1️⃣ SF Leads File (.xlsx / .csv)", type=["xlsx", "csv"], key="leads")
     with col2:
@@ -424,18 +516,17 @@ with tab1:
         else:
             with st.spinner("Classifying leads..."):
                 try:
-                    df_leads = pd.read_excel(leads_file) if leads_file.name.endswith('.xlsx') else pd.read_csv(leads_file)
-                    df_crm = pd.read_excel(crm_file) if crm_file.name.endswith('.xlsx') else pd.read_csv(crm_file)
-                    
+                    df_leads = pd.read_excel(leads_file) if leads_file.name.endswith('.xlsx') else pd.read_csv(leads_file, low_memory=False)
+                    df_crm = pd.read_excel(crm_file) if crm_file.name.endswith('.xlsx') else pd.read_csv(crm_file, low_memory=False)
+
                     df_apify = None
                     if 'enriched_apify_df' in st.session_state:
                         df_apify = st.session_state['enriched_apify_df']
                     elif apify_file:
-                        df_apify = pd.read_excel(apify_file) if apify_file.name.endswith('.xlsx') else pd.read_csv(apify_file)
+                        df_apify = pd.read_excel(apify_file) if apify_file.name.endswith('.xlsx') else pd.read_csv(apify_file, low_memory=False)
                     elif 'generated_urls_df' in st.session_state:
                         df_apify = st.session_state['generated_urls_df']
 
-                    # 0. Filter for Cambodia Nationwide
                     if df_apify is not None and 'countryCode' in df_apify.columns and country_filter:
                         df_apify = df_apify[df_apify['countryCode'].astype(str).str.upper() == country_filter.upper()].copy()
 
@@ -451,14 +542,18 @@ with tab1:
 
                     crm_cols = {
                         'grid': resolve_column(df_crm, ['GRID', 'Account ID', 'Id']),
+                        'backend_id': resolve_column(df_crm, ['Backend ID']),
                         'name': resolve_column(df_crm, ['Account Name', 'Name']),
                         'phone': resolve_column(df_crm, ['Phone', 'Telephone', 'Mobile']),
                         'sangkat': resolve_column(df_crm, ['Sangkat / Khan', 'Sangkat', 'District']),
-                        'lat': resolve_column(df_crm, ['Latitude', 'Lat']),
-                        'lng': resolve_column(df_crm, ['Longitude', 'Lng'])
+                        'lat': resolve_column(df_crm, ['Coordinates (Latitude)', 'Latitude', 'Lat']),
+                        'lng': resolve_column(df_crm, ['Coordinates (Longitude)', 'Longitude', 'Lng'])
                     }
 
-                    # Index CRM for fast O(1) matching
+                    # Automatically strip out MMR-/LAO- rows to keep memory low and prevent crashes
+                    df_crm = filter_cambodia_crm(df_crm, crm_cols, country_filter)
+
+                    # Build fast spatial + hash index
                     crm_index = build_crm_index(df_crm, crm_cols)
 
                     apify_cols = {}
@@ -473,11 +568,14 @@ with tab1:
 
                     results = []
                     for idx, lead_row in df_leads.iterrows():
-                        grid_val = lead_row.get(lead_cols.get('grid', ''), idx)
-                        
+                        grid_val = lead_row.get(lead_cols.get('grid', ''), f"GRID_{idx}")
+
                         crm_label, score, match_acc, match_reason = find_crm_matches(
                             lead_row, df_crm, lead_cols, crm_cols, crm_index,
-                            radius_meters=proximity_radius, p4_threshold=p4_threshold, p3_threshold=p3_threshold
+                            radius_meters=proximity_radius,
+                            p4_threshold=p4_threshold,
+                            p3_threshold=p3_threshold,
+                            city_branch_radius_meters=city_branch_radius
                         )
 
                         final_label = crm_label
@@ -545,7 +643,7 @@ with tab2:
 
     if step1_file:
         df_step1 = pd.read_excel(step1_file) if step1_file.name.endswith('.xlsx') else pd.read_csv(step1_file)
-        
+
         grid_col = resolve_column(df_step1, ['GRID', 'Lead ID', 'Id'])
         name_col = resolve_column(df_step1, ['Company / Account', 'Company', 'Lead Name', 'Name'])
         sangkat_col = resolve_column(df_step1, ['Sangkat / Khan / Province', 'Sangkat', 'District', 'City', 'Street'])
@@ -555,23 +653,23 @@ with tab2:
             for idx, row in df_step1.iterrows():
                 grid_val = row.get(grid_col, f"GRID_{idx}") if grid_col else f"GRID_{idx}"
                 name_val = str(row.get(name_col, '')).strip()
-                
+
                 sangkat_raw = row.get(sangkat_col, '') if sangkat_col else ""
                 sangkat_val = "" if pd.isna(sangkat_raw) or str(sangkat_raw).lower() == 'nan' else str(sangkat_raw).strip()
-                
+
                 full_query = f"{name_val} {sangkat_val} Cambodia".strip()
                 full_query = re.sub(r'\s+', ' ', full_query)
-                
+
                 encoded_q = urllib.parse.quote(full_query)
                 google_url = f"https://www.google.com/maps/search/?api=1&query={encoded_q}"
-                
+
                 generated_data.append({
                     "GRID": grid_val,
                     "Company Name": name_val,
                     "Search Query": full_query,
                     "url": google_url
                 })
-            
+
             df_generated = pd.DataFrame(generated_data)
             st.session_state['generated_urls_df'] = df_generated
             st.success(f"Generated {len(df_generated)} URLs.")
@@ -611,7 +709,7 @@ with tab2:
             df_apify_raw = pd.read_excel(apify_export_file) if apify_export_file.name.endswith('.xlsx') else pd.read_csv(apify_export_file)
 
             input_url_col = resolve_column(df_apify_raw, ['inputStartUrl', 'inputUrl', 'searchUrl', 'url', 'input_url', 'startUrl', 'query', 'url/url', 'input/url', 'Search Query'])
-            
+
             if input_url_col:
                 gen_url_col = resolve_column(df_gen_urls, ['url', 'Google Maps Search URL', 'Search Query'])
                 gen_grid_col = resolve_column(df_gen_urls, ['GRID'])
@@ -675,13 +773,12 @@ with tab3:
 with tab4:
     st.markdown("""
     ### 📖 Cambodian Lead Classifier Guide
-    
-    #### Classification Definitions
-    - **P1 — New:** No CRM match, Apify-confirmed restaurant
-    - **P2 — Please Check:** No Apify result or no category found
-    - **P3 — Potential Match:** Name similarity 0.50–0.74 at same location
-    - **P4 — Duplicate:** Name similarity ≥ 0.75 or exact GRID/Phone match at same location
-    - **Business Closed:** Google confirms permanently or temporarily closed
-    - **Wrong Target Group:** Google Maps category is not food-delivery eligible
-    """)
 
+    #### Classification Definitions
+- **P1 — New:** No CRM match, Apify-confirmed restaurant
+- **P2 — Please Check:** No Apify result or no category found
+- **P3 — Potential Match:** Name similarity 0.50–0.74 at same location
+- **P4 — Duplicate:** Name similarity ≥ 0.75 or exact GRID/Phone/Branch match
+- **Business Closed:** Google confirms permanently or temporarily closed
+- **Wrong Target Group:** Google Maps category is not food-delivery eligible
+    """)
