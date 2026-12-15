@@ -348,6 +348,10 @@ def build_crm_index(crm_df: pd.DataFrame, crm_cols: Dict[str, str]) -> Dict[str,
             name_variants_list.append(extract_name_variants(val))
             if len(nn) >= 4 and strip_generic_words(nn) and nn not in name_map:
                 name_map[nn] = idx
+            # Also index core name without "(Location)" for O(1) translated branch matching (e.g., "fried rice 99")
+            no_p = normalize_cambodian_text(re.sub(r'\([^)]*\)|（[^）]*）', ' ', str(val)))
+            if len(no_p) >= 5 and strip_generic_words(no_p) and no_p not in name_map:
+                name_map[no_p] = idx
             bb_key = extract_brand_branch_key(val)
             if bb_key and bb_key not in brand_branch_map:
                 brand_branch_map[bb_key] = idx
@@ -466,8 +470,7 @@ def find_crm_matches(
         crm_idx = crm_index['phone_map'][lead_phone]
         return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], f"Exact Phone match ({lead_phone})"
 
-    # 3. High-speed O(1) Normalized Full-Name match (ignores brackets/hyphens)
-    # Fixes "Coffee Plus - Angkor" vs "Coffee Plus (Angkor)"
+    # 3. High-speed O(1) Normalized Full-Name & Translated Name match
     raw_lead_name = lead_row.get(lead_cols.get('name', ''), '')
     lead_name = normalize_cambodian_text(raw_lead_name)
     if not lead_name:
@@ -477,14 +480,25 @@ def find_crm_matches(
         crm_idx = crm_index['name_map'][lead_name]
         return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Normalized Name match"
 
-    # 3b. High-speed O(1) Brand + Branch signature match
-    # Catches "Hero Tea - 英歌魂 IFL" == "Hero Tea-英歌魂潮汕功夫奶茶 (IFL)"
+    # Check translated Khmer->English full name in O(1) (e.g., "បាយឆា 99" -> "fried rice 99")
+    translated_lead = normalize_cambodian_text(translate_khmer_culinary(raw_lead_name))
+    if len(translated_lead) >= 5 and translated_lead in crm_index['name_map']:
+        crm_idx = crm_index['name_map'][translated_lead]
+        return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Translated Name match"
+
+    # 3b. High-speed O(1) Brand + Branch signature match ("Hero Tea - 英歌魂 IFL" -> "hero tea|ifl")
     bb_lead_key = extract_brand_branch_key(raw_lead_name)
     if bb_lead_key and bb_lead_key in crm_index.get('brand_branch_map', {}):
         crm_idx = crm_index['brand_branch_map'][bb_lead_key]
         return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Brand + Branch match"
 
+    # Also check O(1) core/translated variants against name_map for city-wide exact branch matches
     lead_variants = extract_name_variants(raw_lead_name)
+    for lv in lead_variants:
+        if len(lv) >= 5 and lv in crm_index['name_map']:
+            crm_idx = crm_index['name_map'][lv]
+            return "P4 — Duplicate", 100.0, crm_df.iloc[crm_idx], "Exact Branch/Translated Name match"
+
     lead_lat, lead_lng = extract_lead_coords(lead_row, lead_cols)
     has_coords = (lead_lat is not None) and (lead_lng is not None)
 
@@ -493,13 +507,18 @@ def find_crm_matches(
     match_reason = "No CRM Match"
 
     if has_coords:
-        search_radius = max(radius_meters, city_branch_radius_meters)
+        # Query ONLY local radius_meters (default 150m) via cKDTree -> ~5 candidates per lead instead of 4,000!
         if crm_index['kd_tree'] is not None:
-            rad = search_radius / 6371000.0
+            rad = radius_meters / 6371000.0
             tree_hits = crm_index['kd_tree'].query_ball_point(np.radians([lead_lat, lead_lng]), r=rad)
             candidate_indices = crm_index['geo_row_indices'][tree_hits]
         else:
-            candidate_indices = crm_index['geo_row_indices']
+            # Fast NumPy bounding-box filter if scipy isn't loaded
+            deg_buf = (radius_meters / 111000.0) * 1.2
+            lats = crm_index['crm_lats']
+            lngs = crm_index['crm_lngs']
+            box_mask = (np.abs(lats - lead_lat) <= deg_buf) & (np.abs(lngs - lead_lng) <= deg_buf)
+            candidate_indices = np.where(box_mask)[0]
 
         lead_nums = set(re.findall(r'\d{2,}', lead_name))
 
@@ -507,26 +526,21 @@ def find_crm_matches(
             c_lat = crm_index['crm_lats'][crm_idx]
             c_lng = crm_index['crm_lngs'][crm_idx]
             dist_m = haversine_distance(lead_lat, lead_lng, c_lat, c_lng)
-            if dist_m > search_radius:
+            if dist_m > radius_meters:
                 continue
 
             crm_name = crm_index['norm_names'][crm_idx]
             if not crm_name:
                 continue
 
-            # Compare full names + bilingual/core brand variants
-            allow_phonetic = (dist_m <= radius_meters)
-            score = score_pair(lead_name, crm_name, allow_phonetic=allow_phonetic)
+            score = score_pair(lead_name, crm_name, allow_phonetic=True)
+            crm_vars = crm_index['name_variants'][crm_idx]
+            for lv in lead_variants:
+                for cv in crm_vars:
+                    v_score = score_pair(lv, cv, allow_phonetic=True)
+                    if v_score > score:
+                        score = v_score
 
-            if dist_m <= radius_meters:
-                crm_vars = crm_index['name_variants'][crm_idx]
-                for lv in lead_variants:
-                    for cv in crm_vars:
-                        v_score = score_pair(lv, cv, allow_phonetic=True)
-                        if v_score > score:
-                            score = v_score
-
-            # Rule A: Ultra-close proximity (<= 50m) + shared brand number (e.g., "555" in Khmer vs English)
             if dist_m <= 50.0 and lead_nums:
                 crm_nums = set(re.findall(r'\d{2,}', crm_name))
                 if lead_nums & crm_nums:
@@ -537,25 +551,10 @@ def find_crm_matches(
             else:
                 reason_detail = f"Proximity ({int(dist_m)}m)"
 
-            # Rule B: Local radius check (<= proximity_radius)
-            if dist_m <= radius_meters:
-                if score > best_score:
-                    best_score = score
-                    best_crm_idx = int(crm_idx)
-                    match_reason = reason_detail
-            # Rule C: City-wide branch fallback (<= 5,000m) when full name+branch OR translated core name >= 90%
-            elif dist_m <= city_branch_radius_meters:
-                city_score = score
-                crm_vars = crm_index['name_variants'][crm_idx]
-                for lv in lead_variants:
-                    for cv in crm_vars:
-                        v_sc = score_pair(lv, cv, allow_phonetic=False)
-                        if v_sc > city_score:
-                            city_score = v_sc
-                if city_score >= 0.90 and city_score > best_score:
-                    best_score = city_score
-                    best_crm_idx = int(crm_idx)
-                    match_reason = f"City-wide Branch Match ({int(dist_m)}m)"
+            if score > best_score:
+                best_score = score
+                best_crm_idx = int(crm_idx)
+                match_reason = reason_detail
 
     if best_crm_idx is not None:
         matched_row = crm_df.iloc[best_crm_idx]
@@ -720,7 +719,6 @@ country_filter = st.sidebar.text_input("Country Code Filter", "KH")
 p3_threshold = st.sidebar.slider("P3 Potential Match starts at (%)", 40, 80, 50, 5) / 100.0
 p4_threshold = st.sidebar.slider("P4 Duplicate starts at (%)", 60, 95, 75, 5) / 100.0
 proximity_radius = st.sidebar.slider("Local GPS Proximity Radius (Meters)", 50, 1000, 150, 25)
-city_branch_radius = st.sidebar.slider("City-Wide Branch Match Radius (Meters)", 1000, 10000, 5000, 500)
 
 default_categories = [
     # English & General
@@ -864,8 +862,7 @@ with tab1:
                             lead_row, df_crm, lead_cols, crm_cols, crm_index,
                             radius_meters=proximity_radius,
                             p4_threshold=p4_threshold,
-                            p3_threshold=p3_threshold,
-                            city_branch_radius_meters=city_branch_radius
+                            p3_threshold=p3_threshold
                         )
 
                         final_label = crm_label
