@@ -7,3 +7,10 @@ lxml>=4.9.0
 shapely>=2.0.0
 pypinyin>=0.50.0
 rapidfuzz>=3.0.0
+Plaintext
+streamlit
+pandas
+numpy
+scipy
+rapidfuzz
+openpyxl
